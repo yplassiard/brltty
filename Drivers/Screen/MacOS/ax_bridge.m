@@ -381,10 +381,10 @@ ax_set_sticky(int enabled) {
 // naming an app long after the user Cmd+Tabbed away. Must be called inside
 // an autorelease pool.
 //
-// Every call is a round trip to the accessibility server, and one screen
-// update asks several times (describe, read, refresh, scroll check, poll,
-// and the observer thread every 100ms): the answer is kept for
-// FRONTMOST_CACHE_MS (see frontmostApplication below).
+// Every call is a round trip to the accessibility server, answered by the
+// application in front: a busy one (Mail, Chrome) answers slowly. The main
+// thread does not ask it once the observer thread runs: see
+// frontmostApplication below.
 static NSRunningApplication *
 uncachedFrontmostApplication(void) {
     NSRunningApplication *app = nil;
@@ -435,12 +435,32 @@ uncachedFrontmostApplication(void) {
     return app;
 }
 
+// The application in front, as the observer thread keeps it: told by the
+// applications themselves (AXApplicationActivated, see the observer thread),
+// and checked by that thread every FRONTMOST_CHECK_INTERVAL. Zero until known,
+// or while the observer thread is not running.
+static _Atomic pid_t frontmostPid = 0;
+static _Atomic int observerRunning;
+
+// Without the observer thread, the answer is kept for FRONTMOST_CACHE_MS:
+// one screen update asks several times (describe, read, refresh, scroll
+// check, poll).
 #define FRONTMOST_CACHE_MS 50
 static _Atomic pid_t frontmostCachePid = 0;
 static _Atomic long long frontmostCacheTime = 0;  // ms
 
 static NSRunningApplication *
 frontmostApplication(void) {
+    if (atomic_load(&observerRunning)) {
+        // Never a request to another application here: the main thread
+        // serves the braille display too.
+        pid_t pid = atomic_load(&frontmostPid);
+        if (pid > 0) {
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (app && !app.terminated) return app;
+        }
+    }
+
     long long now = (long long)(CFAbsoluteTimeGetCurrent() * 1000.0);
     pid_t pid = atomic_load(&frontmostCachePid);
 
@@ -818,7 +838,152 @@ reattachTimerCallback(CFRunLoopTimerRef timer, void *info) {
     reattachIfNeeded();
 }
 
-static id appActivatedObserver = nil;
+// Which application is in front, without asking the one in front.
+//
+// Workspace notifications (NSWorkspaceDidActivateApplicationNotification)
+// never reach brltty: it has no NSApplication, and they are delivered on the
+// main run loop, which it does not run (tried on 2026-12-08, on this thread
+// and on an operation queue). Accessibility tells instead: each running
+// application posts AXApplicationActivated when it comes to the front, to an
+// observer of its own on this thread's run loop. The set of observed
+// applications is brought up to date every FRONTMOST_REFRESH_INTERVAL from
+// the window server (no request to any application), and the focused
+// application is still asked every FRONTMOST_CHECK_INTERVAL, here, for what
+// activation does not tell (an application launched in front before it was
+// observed, Spotlight).
+
+#define FRONTMOST_REFRESH_INTERVAL 2.0  // seconds
+#define FRONTMOST_CHECK_INTERVAL 1.0    // seconds
+#define MAX_ACTIVATION_OBSERVERS 256
+
+typedef struct {
+    pid_t pid;
+    AXObserverRef observer;
+    AXUIElementRef element;
+} ActivationObserver;
+
+static ActivationObserver activationObservers[MAX_ACTIVATION_OBSERVERS];
+static size_t activationObserverCount = 0;
+
+static void reattachIfNeeded(void);
+
+static void
+wakeMainThread(void) {
+    atomic_store(&observerDirty, 1);
+    if (wakePipeWrite >= 0) {
+        unsigned char b = 1;
+        ssize_t r = write(wakePipeWrite, &b, 1);
+        (void)r;
+    }
+}
+
+static void
+setFrontmost(pid_t pid) {
+    if (pid <= 0 || atomic_exchange(&frontmostPid, pid) == pid) return;
+    axDebugLog("frontmost application: pid=%d\n", pid);
+    reattachIfNeeded();
+    wakeMainThread();
+}
+
+static void
+activationCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef notification, void *refcon) {
+    (void)obs;
+    (void)notification;
+    (void)refcon;
+    pid_t pid = 0;
+    if (AXUIElementGetPid(element, &pid) == kAXErrorSuccess) setFrontmost(pid);
+}
+
+static void
+removeActivationObserver(size_t index) {
+    ActivationObserver *entry = &activationObservers[index];
+    AXObserverRemoveNotification(entry->observer, entry->element, kAXApplicationActivatedNotification);
+    CFRunLoopRemoveSource(observerRunLoop, AXObserverGetRunLoopSource(entry->observer), kCFRunLoopDefaultMode);
+    CFRelease(entry->observer);
+    CFRelease(entry->element);
+    activationObservers[index] = activationObservers[--activationObserverCount];
+}
+
+static int
+isObservingActivation(pid_t pid) {
+    for (size_t i = 0; i < activationObserverCount; i += 1) {
+        if (activationObservers[i].pid == pid) return 1;
+    }
+    return 0;
+}
+
+static void
+addActivationObserver(pid_t pid) {
+    if (activationObserverCount == MAX_ACTIVATION_OBSERVERS || isObservingActivation(pid)) return;
+    AXObserverRef observer = NULL;
+    if (AXObserverCreate(pid, activationCallback, &observer) != kAXErrorSuccess || !observer) return;
+    AXUIElementRef element = AXUIElementCreateApplication(pid);
+    if (AXObserverAddNotification(observer, element, kAXApplicationActivatedNotification, NULL) != kAXErrorSuccess) {
+        CFRelease(element);
+        CFRelease(observer);
+        return;
+    }
+    CFRunLoopAddSource(observerRunLoop, AXObserverGetRunLoopSource(observer), kCFRunLoopDefaultMode);
+    activationObservers[activationObserverCount++] = (ActivationObserver){pid, observer, element};
+}
+
+// The owners of on-screen windows (asked of the window server) are
+// observed; observers of processes that are gone are dropped.
+static void
+refreshActivationObservers(void) {
+    @autoreleasepool {
+        for (size_t i = activationObserverCount; i > 0; i -= 1) {
+            NSRunningApplication *app =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:activationObservers[i - 1].pid];
+            if (!app || app.terminated) removeActivationObserver(i - 1);
+        }
+
+        CFArrayRef windows = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        if (!windows) return;
+        CFIndex count = CFArrayGetCount(windows);
+        for (CFIndex i = 0; i < count; i += 1) {
+            CFDictionaryRef w = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+            CFNumberRef layerCF = (CFNumberRef)CFDictionaryGetValue(w, kCGWindowLayer);
+            CFNumberRef pidCF = (CFNumberRef)CFDictionaryGetValue(w, kCGWindowOwnerPID);
+            int layer = -1;
+            pid_t pid = 0;
+            if (!layerCF || !CFNumberGetValue(layerCF, kCFNumberIntType, &layer) || layer != 0) continue;
+            if (!pidCF || !CFNumberGetValue(pidCF, kCFNumberSInt32Type, &pid) || pid <= 0) continue;
+            addActivationObserver(pid);
+        }
+        CFRelease(windows);
+    }
+}
+
+static void
+removeActivationObservers(void) {
+    while (activationObserverCount > 0) removeActivationObserver(activationObserverCount - 1);
+}
+
+static void
+checkFrontmost(void) {
+    @autoreleasepool {
+        NSRunningApplication *app = uncachedFrontmostApplication();
+        if (app) {
+            addActivationObserver(app.processIdentifier);
+            setFrontmost(app.processIdentifier);
+        }
+    }
+}
+
+static void
+frontmostTimerCallback(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    (void)info;
+    static CFAbsoluteTime lastRefresh = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastRefresh >= FRONTMOST_REFRESH_INTERVAL) {
+        lastRefresh = now;
+        refreshActivationObservers();
+    }
+    checkFrontmost();
+}
 
 static void *
 observerLoop(void *unused) {
@@ -833,32 +998,24 @@ observerLoop(void *unused) {
         0, 0, reattachTimerCallback, &ctx);
     CFRunLoopAddTimer(observerRunLoop, timer, kCFRunLoopDefaultMode);
 
-    /* NSWorkspace posts NSWorkspaceDidActivateApplicationNotification on
-     * the main thread of the process running NSWorkspace's notification
-     * center — that's the workspace notification center, which delivers
-     * to whichever thread is observing. Register here so re-attach fires
-     * immediately on app switch instead of waiting for the backup timer. */
-    @autoreleasepool {
-        NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
-        appActivatedObserver = [nc addObserverForName:NSWorkspaceDidActivateApplicationNotification
-                                               object:nil
-                                                queue:nil
-                                           usingBlock:^(NSNotification *note) {
-            (void)note;
-            reattachIfNeeded();
-        }];
-    }
+    // The application in front: known before the first attach, then told
+    // by the applications (see above).
+    refreshActivationObservers();
+    checkFrontmost();
+    CFRunLoopTimerRef frontmostTimer = CFRunLoopTimerCreate(
+        kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + FRONTMOST_CHECK_INTERVAL,
+        FRONTMOST_CHECK_INTERVAL, 0, 0, frontmostTimerCallback, &ctx);
+    CFRunLoopAddTimer(observerRunLoop, frontmostTimer, kCFRunLoopDefaultMode);
 
     // Initial attach so the very first frame is reactive.
     reattachIfNeeded();
 
     CFRunLoopRun();
 
-    if (appActivatedObserver) {
-        NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
-        [nc removeObserver:appActivatedObserver];
-        appActivatedObserver = nil;
-    }
+    CFRunLoopRemoveTimer(observerRunLoop, frontmostTimer, kCFRunLoopDefaultMode);
+    CFRelease(frontmostTimer);
+    removeActivationObservers();
+    atomic_store(&frontmostPid, 0);
 
     CFRunLoopRemoveTimer(observerRunLoop, timer, kCFRunLoopDefaultMode);
     CFRelease(timer);
