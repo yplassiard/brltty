@@ -16,6 +16,9 @@
 #include <stdatomic.h>
 #include <pthread.h>
 #include <unistd.h>
+
+// How long an accessibility request may take before it fails (seconds).
+#define AX_MESSAGING_TIMEOUT 1.0f
 #include <fcntl.h>
 
 // brltty core: schedule a screen redraw on the main update loop. Declared
@@ -377,11 +380,25 @@ ax_set_sticky(int enabled) {
 // main run loop, which brltty (a plain C daemon) never runs, so it can keep
 // naming an app long after the user Cmd+Tabbed away. Must be called inside
 // an autorelease pool.
+//
+// Every call is a round trip to the accessibility server, and one screen
+// update asks several times (describe, read, refresh, scroll check, poll,
+// and the observer thread every 100ms): the answer is kept for
+// FRONTMOST_CACHE_MS (see frontmostApplication below).
 static NSRunningApplication *
-frontmostApplication(void) {
+uncachedFrontmostApplication(void) {
     NSRunningApplication *app = nil;
     AXUIElementRef systemWide = AXUIElementCreateSystemWide();
     if (systemWide) {
+        // Set on the system-wide element, the messaging timeout applies to
+        // every element of the process. The default (6 seconds) left the
+        // main thread stuck on a busy application long enough for the
+        // braille driver to lose the display.
+        static atomic_int timeoutSet = 0;
+        if (!atomic_exchange(&timeoutSet, 1)) {
+            AXUIElementSetMessagingTimeout(systemWide, AX_MESSAGING_TIMEOUT);
+        }
+
         AXUIElementRef focusedApp = copyElementAttribute(systemWide, kAXFocusedApplicationAttribute);
         if (focusedApp) {
             pid_t pid = 0;
@@ -415,6 +432,26 @@ frontmostApplication(void) {
         }
     }
     if (!app) app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    return app;
+}
+
+#define FRONTMOST_CACHE_MS 50
+static _Atomic pid_t frontmostCachePid = 0;
+static _Atomic long long frontmostCacheTime = 0;  // ms
+
+static NSRunningApplication *
+frontmostApplication(void) {
+    long long now = (long long)(CFAbsoluteTimeGetCurrent() * 1000.0);
+    pid_t pid = atomic_load(&frontmostCachePid);
+
+    if (pid > 0 && now - atomic_load(&frontmostCacheTime) < FRONTMOST_CACHE_MS) {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (app && !app.terminated) return app;
+    }
+
+    NSRunningApplication *app = uncachedFrontmostApplication();
+    atomic_store(&frontmostCachePid, app ? app.processIdentifier : 0);
+    atomic_store(&frontmostCacheTime, now);
     return app;
 }
 
