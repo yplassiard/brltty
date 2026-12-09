@@ -1831,6 +1831,37 @@ ax_target_bundle_id(char *out_buf, size_t out_len) {
     return written;
 }
 
+// The number of characters of a text element, without copying its text.
+static int
+copyCharacterCount(AXUIElementRef element, CFIndex *out) {
+    if (!element) return 0;
+    CFTypeRef countCF = NULL;
+    if (AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute, &countCF) != kAXErrorSuccess
+        || !countCF) return 0;
+    int ok = CFGetTypeID(countCF) == CFNumberGetTypeID()
+          && CFNumberGetValue((CFNumberRef)countCF, kCFNumberCFIndexType, out);
+    CFRelease(countCF);
+    return ok;
+}
+
+// A slice of a text element's text (autoreleased), or nil.
+static NSString *
+copyStringForRange(AXUIElementRef element, CFRange range) {
+    if (!element) return nil;
+    AXValueRef rangeRef = AXValueCreate(kAXValueCFRangeType, &range);
+    if (!rangeRef) return nil;
+    CFTypeRef sliceCF = NULL;
+    AXError err = AXUIElementCopyParameterizedAttributeValue(
+        element, kAXStringForRangeParameterizedAttribute, rangeRef, &sliceCF);
+    CFRelease(rangeRef);
+    if (err != kAXErrorSuccess || !sliceCF) return nil;
+    if (CFGetTypeID(sliceCF) != CFStringGetTypeID()) {
+        CFRelease(sliceCF);
+        return nil;
+    }
+    return [(NSString *)sliceCF autorelease];
+}
+
 size_t
 ax_fingerprint(char *out_buf, size_t out_len) {
     if (!out_buf || out_len == 0) return 0;
@@ -1849,7 +1880,16 @@ ax_fingerprint(char *out_buf, size_t out_len) {
 
         NSString *winTitle = copyStringAttribute(window, kAXTitleAttribute) ?: @"";
         NSString *focusedTitle = copyStringAttribute(focused, kAXTitleAttribute) ?: @"";
-        NSString *focusedValue = copyStringAttribute(focused, kAXValueAttribute) ?: @"";
+        /* This runs at every poll (every 40ms): never copy the focused
+         * element's whole value. In a terminal that is the whole
+         * scrollback, which the terminal then serializes each time. Its
+         * length and its end are all the fingerprint needs. */
+        CFIndex focusedLength = 0;
+        NSString *focusedValue = nil;
+        if (!copyCharacterCount(focused, &focusedLength)) {
+            focusedValue = copyStringAttribute(focused, kAXValueAttribute) ?: @"";
+            focusedLength = (CFIndex)focusedValue.length;
+        }
 
         // The selected range fingerprint catches caret moves within the same
         // text body; without it, brltty would not refresh when only the
@@ -1874,13 +1914,8 @@ ax_fingerprint(char *out_buf, size_t out_len) {
                     && v.length > 0) {
                     visibleStr = [NSString stringWithFormat:@"%ld,%ld", (long)v.location, (long)v.length];
 
-                    AXValueRef rangeRef = AXValueCreate(kAXValueCFRangeType, &v);
-                    CFTypeRef sliceCF = NULL;
-                    if (AXUIElementCopyParameterizedAttributeValue(
-                          textContainer, kAXStringForRangeParameterizedAttribute,
-                          rangeRef, &sliceCF) == kAXErrorSuccess && sliceCF
-                          && CFGetTypeID(sliceCF) == CFStringGetTypeID()) {
-                        NSString *visible = [(NSString *)sliceCF autorelease];
+                    NSString *visible = copyStringForRange(textContainer, v);
+                    if (visible) {
                         // Sample 32 chars from the start and 32 from the end
                         // to keep the fingerprint cheap while still reacting
                         // to typing and scrollback updates.
@@ -1892,8 +1927,6 @@ ax_fingerprint(char *out_buf, size_t out_len) {
                             : @"";
                         contentHash = [NSString stringWithFormat:@"%lu:%@:%@",
                                           (unsigned long)len, head, tail];
-                    } else if (sliceCF) {
-                        CFRelease(sliceCF);
                     }
                 }
                 CFRelease(textContainer);
@@ -1902,14 +1935,20 @@ ax_fingerprint(char *out_buf, size_t out_len) {
 
         // Terminal.app reports no visible range: sample the end of the
         // whole text instead, where its live screen is.
-        if (!contentHash.length && focusedValue.length) {
-            NSUInteger len = focusedValue.length;
-            contentHash = len > 256 ? [focusedValue substringFromIndex:len - 256] : focusedValue;
+        if (!contentHash.length && focusedLength > 0) {
+            if (focusedValue) {
+                NSUInteger len = focusedValue.length;
+                contentHash = len > 256 ? [focusedValue substringFromIndex:len - 256] : focusedValue;
+            } else {
+                CFIndex tailLength = focusedLength > 256 ? 256 : focusedLength;
+                contentHash = copyStringForRange(
+                    focused, CFRangeMake(focusedLength - tailLength, tailLength)) ?: @"";
+            }
         }
 
-        NSString *fp = [NSString stringWithFormat:@"%d|%@|%@|%lu|%@|%@|%@",
+        NSString *fp = [NSString stringWithFormat:@"%d|%@|%@|%ld|%@|%@|%@",
                           pid, winTitle, focusedTitle,
-                          (unsigned long)focusedValue.length,
+                          (long)focusedLength,
                           rangeStr, visibleStr, contentHash];
         const char *cstr = [fp UTF8String];
         if (cstr) {
