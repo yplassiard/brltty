@@ -1155,6 +1155,35 @@ specialKeyToVK(uint16_t codepoint, CGKeyCode *outVK) {
     return 0;
 }
 
+/* The flags a key carries by itself on a real keyboard: the arrows are on
+ * the numeric pad and behind Fn, the other navigation and function keys
+ * behind Fn. Every event is given its flags explicitly: an event created
+ * from our (cached, private-state) source inherits the flags of the keys
+ * posted before it, so after an arrow every character went out marked as
+ * coming from the numeric pad, and a terminal in application keypad mode
+ * then sent its keypad sequence (ESC O n for "."). */
+static CGEventFlags
+intrinsicKeyFlags(CGKeyCode vk) {
+    switch (vk) {
+        case VK_LeftArrow: case VK_RightArrow:
+        case VK_UpArrow:   case VK_DownArrow:
+            return kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn;
+
+        case VK_PageUp: case VK_PageDown:
+        case VK_Home:   case VK_End:
+        case VK_Help:   case VK_ForwardDelete:
+        case VK_F1:  case VK_F2:  case VK_F3:  case VK_F4:
+        case VK_F5:  case VK_F6:  case VK_F7:  case VK_F8:
+        case VK_F9:  case VK_F10: case VK_F11: case VK_F12:
+        case VK_F13: case VK_F14: case VK_F15: case VK_F16:
+        case VK_F17: case VK_F18: case VK_F19: case VK_F20:
+            return kCGEventFlagMaskSecondaryFn;
+
+        default:
+            return 0;
+    }
+}
+
 static CGEventFlags
 modifierFlagsFromBrltty(uint32_t key) {
     CGEventFlags flags = 0;
@@ -1194,6 +1223,7 @@ postModifierKeys(CGEventSourceRef src, CGEventFlags flags, bool down, pid_t pid)
         if (flags & m->flag) {
             CGEventRef ev = CGEventCreateKeyboardEvent(src, m->vk, down);
             if (ev) {
+                CGEventSetFlags(ev, down ? flags : 0);
                 postKeyboardEvent(ev, pid);
                 CFRelease(ev);
             }
@@ -1327,6 +1357,7 @@ ax_post_key(uint32_t key) {
     if (!src) return 0;
 
     CGEventRef down = NULL, up = NULL;
+    CGEventFlags keyFlags = 0;
 
     if (value >= BR_UNICODE_ROW) {
         CGKeyCode vk = 0;
@@ -1336,6 +1367,7 @@ ax_post_key(uint32_t key) {
         }
         down = CGEventCreateKeyboardEvent(src, vk, true);
         up   = CGEventCreateKeyboardEvent(src, vk, false);
+        keyFlags = intrinsicKeyFlags(vk);
     } else if (flags && value < 0x10000) {
         /* Modifier + printable character: resolve to a real virtual
          * keycode via the user's current keyboard layout. macOS matches
@@ -1357,6 +1389,7 @@ ax_post_key(uint32_t key) {
     if (!down || !up) {
         if (down) { CFRelease(down); down = NULL; }
         if (up)   { CFRelease(up);   up   = NULL; }
+        keyFlags = 0;
         // Printable / control codepoint, no modifiers (or no layout
         // mapping): Unicode string injection. CGEventKeyboardSetUnicodeString
         // accepts UTF-16, so we surrogate-encode for chars >= U+10000.
@@ -1381,10 +1414,8 @@ ax_post_key(uint32_t key) {
 
     int ok = 0;
     if (down && up) {
-        if (flags) {
-            CGEventSetFlags(down, flags);
-            CGEventSetFlags(up, flags);
-        }
+        CGEventSetFlags(down, flags | keyFlags);
+        CGEventSetFlags(up, flags | keyFlags);
         /* When the main event uses Unicode injection (keycode 0), macOS
          * has no separate modifier release to balance the flagged event,
          * so the modifier appears "held" to subsequent physical or
